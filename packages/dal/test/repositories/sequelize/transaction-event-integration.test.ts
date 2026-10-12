@@ -548,6 +548,43 @@ describe('SequelizeTransactionEventRepository', () => {
       expect(await repo.findByTransactionId(TENANT_A, 'NOPE')).toBeUndefined();
     });
 
+    it('findByTransactionId and getTransactions never join events and meter values in one query', async () => {
+      await aStation();
+      const repo = makeRepo();
+      for (const [seqNo, eventType, kwh, at] of [
+        [0, OCPP2_0_1.TransactionEventEnumType.Started, 1, T0],
+        [1, OCPP2_0_1.TransactionEventEnumType.Updated, 2, T1],
+        [2, OCPP2_0_1.TransactionEventEnumType.Updated, 3, T2],
+      ] as const) {
+        await repo.createOrUpdateTransactionByTransactionEventAndStationId(
+          TENANT_A,
+          aTxEvent(eventType, { seqNo, timestamp: at, meterValue: [aRegisterSample(kwh, at)] }),
+          STATION,
+        );
+      }
+      const statements: string[] = [];
+      const logging = h.sequelizeInstance.options.logging;
+      h.sequelizeInstance.options.logging = (sql: string) => statements.push(sql);
+      let found: Transaction | undefined;
+      let listed: Transaction[];
+      try {
+        found = await repo.findByTransactionId(TENANT_A, TX);
+        listed = await repo.getTransactions(TENANT_A);
+      } finally {
+        h.sequelizeInstance.options.logging = logging;
+      }
+
+      const joinsBoth = statements.filter(
+        (sql) => sql.includes('"TransactionEvents"') && sql.includes('"MeterValues"'),
+      );
+      expect(joinsBoth).toEqual([]);
+      expect(found!.transactionEvents).toHaveLength(3);
+      expect(found!.meterValues).toHaveLength(3);
+      expect(listed).toHaveLength(1);
+      expect(listed[0].transactionEvents).toHaveLength(3);
+      expect(listed[0].meterValues).toHaveLength(3);
+    });
+
     it('getTransactions and getTransactionsCount honor the updatedAt window and limit', async () => {
       await aStation();
       await aTransactionRow({ transactionId: 'T-1' });
@@ -605,6 +642,47 @@ describe('SequelizeTransactionEventRepository', () => {
 
       expect(found!.transactionId).toBe('T-OLD');
       expect(noneOnEvse).toBeUndefined();
+    });
+
+    it('getActiveTransactionByStationIdAndEvseId loads the transaction without its events or meter values', async () => {
+      await aStation();
+      const repo = makeRepo();
+      const evse = { id: 1, connectorId: 1 };
+      const started = await repo.createOrUpdateTransactionByTransactionEventAndStationId(
+        TENANT_A,
+        aTxEvent(OCPP2_0_1.TransactionEventEnumType.Started, {
+          evse,
+          meterValue: [aRegisterSample(1, T0)],
+        }),
+        STATION,
+      );
+      const readings: Array<[number, string]> = [
+        [2, T1],
+        [3, T2],
+      ];
+      for (const [i, [kwh, at]] of readings.entries()) {
+        await repo.createOrUpdateTransactionByTransactionEventAndStationId(
+          TENANT_A,
+          aTxEvent(OCPP2_0_1.TransactionEventEnumType.Updated, {
+            evse,
+            timestamp: at,
+            seqNo: i + 1,
+            triggerReason: OCPP2_0_1.TriggerReasonEnumType.MeterValuePeriodic,
+            meterValue: [aRegisterSample(kwh, at)],
+          }),
+          STATION,
+        );
+      }
+      expect(await TransactionEvent.count()).toBe(3);
+      expect(await MeterValue.count()).toBe(3);
+
+      const found = await repo.getActiveTransactionByStationIdAndEvseId(TENANT_A, STATION, 1);
+
+      expect(found!.id).toBe(started.id);
+      expect(Number(found!.totalKwh)).toBe(2);
+      expect(found!.transactionEvents).toBeUndefined();
+      expect(found!.meterValues).toBeUndefined();
+      expect(found!.evse!.evseTypeId).toBe(1);
     });
   });
 
