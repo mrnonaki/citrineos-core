@@ -10,7 +10,7 @@ import {
   OCPP2_0_1,
   type OCPP2_request_types,
 } from '@citrineos/types';
-import type { WhereOptions } from 'sequelize';
+import type { Includeable, WhereOptions } from 'sequelize';
 import { Op } from 'sequelize';
 import type {
   IChargingStationSequenceRepository,
@@ -31,6 +31,22 @@ import { Transaction } from '../../models/transaction-event/transaction.js';
 import { TransactionEvent } from '../../models/transaction-event/transaction-event.js';
 import { SequelizeRepository, type SequelizeRepositoryDependencies } from './base.js';
 import { SequelizeChargingStationSequenceRepository } from './charging-station-sequence.js';
+
+/**
+ * A transaction's events and meter values, each fetched by its own query: joined in one query they return
+ * events × meter values rows, which grows quadratically with the length of a session.
+ */
+function transactionHistoryIncludes(): Includeable[] {
+  return [
+    {
+      model: TransactionEvent,
+      as: Transaction.TRANSACTION_EVENTS_ALIAS,
+      include: [EvseType],
+      separate: true,
+    },
+    { model: MeterValue, separate: true },
+  ];
+}
 
 /** Seconds between the transaction start and the newest meter value; 1.6 has no reported value. */
 function elapsedSecondsSinceStart(
@@ -549,10 +565,7 @@ export class SequelizeTransactionEventRepository
   ): Promise<Transaction | undefined> {
     return this.transaction.readOnlyOneByQuery(tenantId, {
       where: { transactionId },
-      include: [
-        { model: TransactionEvent, as: Transaction.TRANSACTION_EVENTS_ALIAS, include: [EvseType] },
-        MeterValue,
-      ],
+      include: transactionHistoryIncludes(),
     });
   }
 
@@ -565,10 +578,7 @@ export class SequelizeTransactionEventRepository
   ): Promise<Transaction[]> {
     const queryOptions: any = {
       where: {},
-      include: [
-        { model: TransactionEvent, as: Transaction.TRANSACTION_EVENTS_ALIAS, include: [EvseType] },
-        MeterValue,
-      ],
+      include: transactionHistoryIncludes(),
     };
 
     if (dateFrom) {
