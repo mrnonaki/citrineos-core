@@ -12,7 +12,7 @@ import {
   Tariff,
   TransactionEvent,
 } from '@dal/db/sequelize/index.js';
-import type { MeterValueDto, SampledValue, SystemConfig } from '@citrineos/types';
+import type { MeterValueDto, SampledValue, SystemConfig, TransactionDto } from '@citrineos/types';
 import {
   IdTokenEnum,
   MeasurandEnum,
@@ -497,6 +497,38 @@ describe('SequelizeTransactionEventRepository', () => {
       expect(found!.transactionEvents).toHaveLength(2);
       expect(found!.meterValues).toHaveLength(2);
       expect(await repo.findByTransactionId(TENANT_A, 'NOPE')).toBeUndefined();
+    });
+
+    it('findByTransactionId never joins events and meter values in one query', async () => {
+      await aStation();
+      const repo = makeRepo();
+      for (const [seqNo, eventType, kwh, at] of [
+        [0, OCPP2_0_1.TransactionEventEnumType.Started, 1, T0],
+        [1, OCPP2_0_1.TransactionEventEnumType.Updated, 2, T1],
+        [2, OCPP2_0_1.TransactionEventEnumType.Updated, 3, T2],
+      ] as const) {
+        await repo.createOrUpdateTransactionByTransactionEventAndStationId(
+          TENANT_A,
+          aTxEvent(eventType, { seqNo, timestamp: at, meterValue: [aRegisterSample(kwh, at)] }),
+          STATION,
+        );
+      }
+      const statements: string[] = [];
+      const logging = h.sequelizeInstance.options.logging;
+      h.sequelizeInstance.options.logging = (sql: string) => statements.push(sql);
+      let found: TransactionDto | undefined;
+      try {
+        found = await repo.findByTransactionId(TENANT_A, TX);
+      } finally {
+        h.sequelizeInstance.options.logging = logging;
+      }
+
+      const joinsBoth = statements.filter(
+        (sql) => sql.includes('"TransactionEvents"') && sql.includes('"MeterValues"'),
+      );
+      expect(joinsBoth).toEqual([]);
+      expect(found!.transactionEvents).toHaveLength(3);
+      expect(found!.meterValues).toHaveLength(3);
     });
 
     it('getActiveTransactionByStationIdAndEvseId picks the most recently updated active transaction', async () => {

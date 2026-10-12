@@ -13,6 +13,7 @@ import {
   OCPP2_0_1,
   type OCPP2_request_types,
 } from '@citrineos/types';
+import type { Includeable } from 'sequelize';
 import { Op } from 'sequelize';
 import type {
   IChargingStationSequenceRepository,
@@ -34,6 +35,22 @@ import { TransactionEvent } from '../../models/transaction-event/transaction-eve
 import { SequelizeRepository, type SequelizeRepositoryDependencies } from './base.js';
 import { SequelizeChargingStationSequenceRepository } from './charging-station-sequence.js';
 import { elapsedSecondsSinceStart, transactionInfoForRow } from '../utils.js';
+
+/**
+ * A transaction's events and meter values, each fetched by its own query: joined in one query they return
+ * events × meter values rows, which grows quadratically with the length of a session.
+ */
+function transactionHistoryIncludes(): Includeable[] {
+  return [
+    {
+      model: TransactionEvent,
+      as: Transaction.TRANSACTION_EVENTS_ALIAS,
+      include: [EvseType],
+      separate: true,
+    },
+    { model: MeterValue, separate: true },
+  ];
+}
 
 export class SequelizeTransactionEventRepository
   extends SequelizeRepository<TransactionEvent>
@@ -477,10 +494,7 @@ export class SequelizeTransactionEventRepository
   ): Promise<TransactionDto | undefined> {
     return this.transaction.readOnlyOneByQuery(tenantId, {
       where: { transactionId },
-      include: [
-        { model: TransactionEvent, as: Transaction.TRANSACTION_EVENTS_ALIAS, include: [EvseType] },
-        MeterValue,
-      ],
+      include: transactionHistoryIncludes(),
     });
   }
 
