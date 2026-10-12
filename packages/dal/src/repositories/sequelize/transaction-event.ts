@@ -495,15 +495,9 @@ export class SequelizeTransactionEventRepository
           stationId: await stationIdFilter(tenantId, ocppConnectionName),
           isActive: true,
         },
-        include: [
-          {
-            model: TransactionEvent,
-            as: Transaction.TRANSACTION_EVENTS_ALIAS,
-            include: [EvseType],
-          },
-          MeterValue,
-          { model: Evse, where: { evseTypeId: evseId }, required: true },
-        ],
+        // Keep hasMany associations out: TransactionEvent and MeterValue together join to events × meter values
+        // rows, which on a long session exhausts the heap on every MeterValuesRequest. Callers read own columns only.
+        include: [{ model: Evse, where: { evseTypeId: evseId }, required: true }],
       })
       .then((transactions) => {
         if (transactions.length > 1) {
