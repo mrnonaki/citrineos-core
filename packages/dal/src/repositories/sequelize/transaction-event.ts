@@ -510,8 +510,13 @@ export class SequelizeTransactionEventRepository
     return this.transaction.readOnlyOneByQuery(tenantId, {
       where: { transactionId },
       include: [
-        { model: TransactionEvent, as: Transaction.TRANSACTION_EVENTS_ALIAS, include: [EvseType] },
-        MeterValue,
+        {
+          model: TransactionEvent,
+          as: Transaction.TRANSACTION_EVENTS_ALIAS,
+          include: [EvseType],
+          separate: true,
+        },
+        { model: MeterValue, separate: true },
       ],
     });
   }
