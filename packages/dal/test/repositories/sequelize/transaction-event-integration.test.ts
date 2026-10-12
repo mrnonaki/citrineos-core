@@ -606,6 +606,47 @@ describe('SequelizeTransactionEventRepository', () => {
       expect(found!.transactionId).toBe('T-OLD');
       expect(noneOnEvse).toBeUndefined();
     });
+
+    it('getActiveTransactionByStationIdAndEvseId loads the transaction without its events or meter values', async () => {
+      await aStation();
+      const repo = makeRepo();
+      const evse = { id: 1, connectorId: 1 };
+      const started = await repo.createOrUpdateTransactionByTransactionEventAndStationId(
+        TENANT_A,
+        aTxEvent(OCPP2_0_1.TransactionEventEnumType.Started, {
+          evse,
+          meterValue: [aRegisterSample(1, T0)],
+        }),
+        STATION,
+      );
+      const readings: Array<[number, string]> = [
+        [2, T1],
+        [3, T2],
+      ];
+      for (const [i, [kwh, at]] of readings.entries()) {
+        await repo.createOrUpdateTransactionByTransactionEventAndStationId(
+          TENANT_A,
+          aTxEvent(OCPP2_0_1.TransactionEventEnumType.Updated, {
+            evse,
+            timestamp: at,
+            seqNo: i + 1,
+            triggerReason: OCPP2_0_1.TriggerReasonEnumType.MeterValuePeriodic,
+            meterValue: [aRegisterSample(kwh, at)],
+          }),
+          STATION,
+        );
+      }
+      expect(await TransactionEvent.count()).toBe(3);
+      expect(await MeterValue.count()).toBe(3);
+
+      const found = await repo.getActiveTransactionByStationIdAndEvseId(TENANT_A, STATION, 1);
+
+      expect(found!.id).toBe(started.id);
+      expect(Number(found!.totalKwh)).toBe(2);
+      expect(found!.transactionEvents).toBeUndefined();
+      expect(found!.meterValues).toBeUndefined();
+      expect(found!.evse!.evseTypeId).toBe(1);
+    });
   });
 
   describe('OCPP 1.6 start and stop', () => {
