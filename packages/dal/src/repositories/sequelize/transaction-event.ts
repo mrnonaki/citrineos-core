@@ -527,15 +527,8 @@ export class SequelizeTransactionEventRepository
           stationId: await stationIdFilter(tenantId, ocppConnectionName),
           isActive: true,
         },
-        include: [
-          {
-            model: TransactionEvent,
-            as: Transaction.TRANSACTION_EVENTS_ALIAS,
-            include: [EvseType],
-          },
-          MeterValue,
-          { model: Evse, where: { evseTypeId: evseId }, required: true },
-        ],
+        // No hasMany includes: events and meter values joined together return N × M rows.
+        include: [{ model: Evse, where: { evseTypeId: evseId }, required: true }],
       })
       .then((transactions) => {
         if (transactions.length > 1) {
