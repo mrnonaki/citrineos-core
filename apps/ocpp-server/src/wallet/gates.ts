@@ -427,7 +427,11 @@ export class SuspendedEvGate {
     const txId = p.transactionInfo?.transactionId;
     if (txId == null) return;
     const key = `${evt.tenantId}:tx:${evt.ocppConnectionName}:${txId}`;
-    const suspended = p.eventType !== 'Ended' && p.transactionInfo?.chargingState === 'SuspendedEV';
+    // Stations send chargingState only when it changes; a periodic MeterValue
+    // frame without it means "unchanged" and must not cancel the arm.
+    const chargingState = p.transactionInfo?.chargingState;
+    const suspended = p.eventType !== 'Ended' && chargingState === 'SuspendedEV';
+    const leftSuspended = p.eventType === 'Ended' || (chargingState != null && !suspended);
     if (suspended) {
       this._schedule(key, async () => {
         // Post-debounce re-read: the resume/end frame may have been consumed by
@@ -449,7 +453,7 @@ export class SuspendedEvGate {
           await ocppEvseIdForTx(cur, this._logger),
         );
       });
-    } else if (this._timers.has(key)) {
+    } else if (leftSuspended && this._timers.has(key)) {
       // Resumed charging OR Ended before the debounce elapsed — cancel. The
       // post-debounce re-read is the safety net when this cancel lands on a
       // different replica than the arm.
