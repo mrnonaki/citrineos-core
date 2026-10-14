@@ -69,6 +69,23 @@ export default defineConfig({
       nodeProject('base', './packages/base'),
       nodeProject('ocpi', './packages/ocpi'),
       nodeProject('mock-msp', './apps/mock-msp'),
+      // Wallet unit tests only — the rest of apps/ocpp-server/test is the
+      // testcontainers e2e/migration lanes, which need a built server.
+      {
+        test: {
+          name: 'ocpp-server-wallet',
+          root: r('./apps/ocpp-server'),
+          environment: 'node' as const,
+          include: ['test/wallet/**/*.test.ts'],
+          exclude: sharedExclude,
+          typecheck: {
+            ...typecheck([], './config/tsconfig.test.json'),
+            include: ['test/wallet/**/*.test.ts'],
+          },
+          ...TIMEOUTS,
+        },
+        resolve: { alias },
+      },
       // operator-ui owns its own Playwright e2e specs; vitest can't run them
       // (they call @playwright/test's test.use(), which only works under the
       // Playwright runner). Only that tests/ tree is excluded — unit tests
