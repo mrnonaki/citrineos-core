@@ -111,11 +111,17 @@ function pgConfig() {
   } as never;
 }
 
-function aDtoEvent() {
+function aDtoEvent(eventId = 'evt-42', payload: { id: number } = { id: 7 }) {
   return new DtoEvent(
-    'evt-42',
+    eventId,
     { eventType: DtoEventType.INSERT, objectType: DtoEventObjectType.Location },
-    { id: 7 },
+    payload,
+  );
+}
+
+function publishedEventIds(channel: ReturnType<typeof aChannel>): string[] {
+  return channel.publish.mock.calls.map(
+    (c) => (c[3] as { headers: { eventId: string } }).headers.eventId,
   );
 }
 
@@ -174,11 +180,15 @@ describe('RabbitMqDtoSender', () => {
     });
   });
 
-  it('sendEvent without an open channel throws', async () => {
-    const sender = new RabbitMqDtoSender({ config: amqpConfig(), logger: aLogger() } as never);
+  it('sendEvent without an open channel buffers the event instead of rejecting', async () => {
+    const logger = aLogger();
+    const sender = new RabbitMqDtoSender({ config: amqpConfig(), logger } as never);
 
-    await expect(sender.sendEvent(aDtoEvent())).rejects.toThrow(
-      'RabbitMQ is down. Cannot send message.',
+    await expect(sender.sendEvent(aDtoEvent())).resolves.toBe(false);
+    await expect(sender.sendEvent(aDtoEvent('evt-43'))).resolves.toBe(false);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls[0][0]).toBe(
+      'RabbitMQ channel unavailable; buffering events for later publish, starting with evt-42.',
     );
   });
 
@@ -233,6 +243,107 @@ describe('RabbitMqDtoSender', () => {
     await sender.sendEvent(aDtoEvent());
     expect(channel2.publish).toHaveBeenCalledTimes(1);
     expect(channel1.publish).not.toHaveBeenCalled();
+  });
+
+  function closeConnection(connection: ReturnType<typeof aConnection>) {
+    const onClose = connection.connection.on.mock.calls.filter((c) => c[0] === 'close')[0][1] as (
+      ...args: unknown[]
+    ) => void;
+    onClose();
+  }
+
+  /** The next amqp.connect resolves only once the returned release() is called. */
+  function nextConnectPending(channel: ReturnType<typeof aChannel>) {
+    const connection = aConnection(channel);
+    let release: () => void = () => {};
+    amqp.connect.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(connection);
+        }),
+    );
+    return { connection, release: () => release() };
+  }
+
+  /** A sender whose connection has just dropped; the reconnect stays pending until released. */
+  async function senderInOutage() {
+    const channel1 = aChannel();
+    const conn1 = aConnection(channel1);
+    const channel2 = aChannel();
+    amqp.connect.mockResolvedValueOnce(conn1);
+    const second = nextConnectPending(channel2);
+    const logger = aLogger();
+    const sender = new RabbitMqDtoSender({ config: amqpConfig(), logger } as never);
+    await sender.init();
+    closeConnection(conn1);
+    return {
+      sender,
+      channel1,
+      channel2,
+      conn2: second.connection,
+      logger,
+      reconnect: second.release,
+    };
+  }
+
+  it('events buffered while the broker is down are replayed in order once it is back', async () => {
+    const { sender, channel1, channel2, logger, reconnect } = await senderInOutage();
+
+    await expect(sender.sendEvent(aDtoEvent('evt-1', { id: 1 }))).resolves.toBe(false);
+    await expect(sender.sendEvent(aDtoEvent('evt-2', { id: 2 }))).resolves.toBe(false);
+    expect(channel1.publish).not.toHaveBeenCalled();
+    expect(channel2.publish).not.toHaveBeenCalled();
+
+    reconnect();
+    await vi.waitFor(() => expect(channel2.publish).toHaveBeenCalledTimes(2));
+
+    expect(publishedEventIds(channel2)).toEqual(['evt-1', 'evt-2']);
+    expect(logger.info).toHaveBeenCalledWith('Replaying 2 buffered event(s) to RabbitMQ.');
+
+    // Direct path again once the backlog is drained.
+    await expect(sender.sendEvent(aDtoEvent('evt-3', { id: 3 }))).resolves.toBe(true);
+    expect(publishedEventIds(channel2)).toEqual(['evt-1', 'evt-2', 'evt-3']);
+  });
+
+  it('the outage buffer is bounded: past 1000 events the oldest is dropped with a warning', async () => {
+    const { sender, channel2, logger, reconnect } = await senderInOutage();
+
+    for (let i = 0; i < 1001; i++) {
+      await sender.sendEvent(aDtoEvent(`evt-${i}`, { id: i }));
+    }
+
+    const drops = logger.warn.mock.calls.filter((c: unknown[]) =>
+      String(c[0]).includes('dropping oldest'),
+    );
+    expect(drops).toHaveLength(1);
+    expect(drops[0][0]).toBe('Pending-event buffer is full (1000); dropping oldest event evt-0.');
+
+    reconnect();
+    await vi.waitFor(() => expect(channel2.publish).toHaveBeenCalledTimes(1000));
+    const ids = publishedEventIds(channel2);
+    expect(ids[0]).toBe('evt-1');
+    expect(ids[999]).toBe('evt-1000');
+  });
+
+  it('an event whose replay fails because the connection dropped again stays buffered', async () => {
+    const { sender, channel2, conn2, logger, reconnect } = await senderInOutage();
+    const channel3 = aChannel();
+    const third = nextConnectPending(channel3);
+    channel2.assertExchange.mockImplementationOnce(async () => {
+      closeConnection(conn2);
+      throw new Error('Channel closed');
+    });
+    await sender.sendEvent(aDtoEvent('evt-1', { id: 1 }));
+    await sender.sendEvent(aDtoEvent('evt-2', { id: 2 }));
+
+    reconnect();
+    await vi.waitFor(() => expect(amqp.connect).toHaveBeenCalledTimes(3));
+    expect(channel2.publish).not.toHaveBeenCalled();
+
+    third.release();
+    await vi.waitFor(() => expect(channel3.publish).toHaveBeenCalledTimes(2));
+    expect(publishedEventIds(channel3)).toEqual(['evt-1', 'evt-2']);
+    expect(logger.error).not.toHaveBeenCalled();
   });
 });
 
@@ -606,6 +717,7 @@ describe('PgNotifyEventSubscriber', () => {
     const handleError = vi.fn();
     await subscriber.subscribe('tariff-events', handleEvent, handleError);
 
+    // Same shape as pg's own dispatch: a plain emitter callback with no promise plumbing.
     expect(() =>
       client.emit('notification', {
         channel: 'tariff-events',
@@ -695,10 +807,17 @@ describe('PgNotifyEventSubscriber', () => {
 });
 
 describe('DtoRouter over pg NOTIFY and RabbitMQ', () => {
-  it('a notification while the broker is reconnecting does not escape the pg emitter', async () => {
+  it('a notification while the broker is reconnecting is published once it is back', async () => {
     const channel = aChannel();
     const connection = aConnection(channel);
-    amqp.connect.mockResolvedValueOnce(connection).mockReturnValueOnce(new Promise(() => {}));
+    const channel2 = aChannel();
+    let reconnect: () => void = () => {};
+    amqp.connect.mockResolvedValueOnce(connection).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reconnect = () => resolve(aConnection(channel2));
+        }),
+    );
     const logger = aLogger();
     const config = Object.assign({}, amqpConfig(), pgConfig());
     const router = new DtoRouter({
@@ -723,10 +842,14 @@ describe('DtoRouter over pg NOTIFY and RabbitMQ', () => {
     ).not.toThrow();
 
     await vi.waitFor(() =>
-      expect(logger.error).toHaveBeenCalledWith(
-        'location-events received error for eventType UPDATE and objectType Location: RabbitMQ is down. Cannot send message.',
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringMatching(/^RabbitMQ channel unavailable; buffering/),
       ),
     );
+
+    reconnect();
+    await vi.waitFor(() => expect(channel2.publish).toHaveBeenCalledTimes(1));
     expect(channel.publish).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
   });
 });

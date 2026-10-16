@@ -17,6 +17,7 @@ export class RabbitMqDtoSender extends AbstractDtoEventSender implements IDtoEve
    */
   private static readonly QUEUE_PREFIX = 'amqp_queue_';
   private static readonly RECONNECT_DELAY = 5000;
+  private static readonly MAX_PENDING_EVENTS = 1000;
 
   /**
    * Fields
@@ -25,6 +26,8 @@ export class RabbitMqDtoSender extends AbstractDtoEventSender implements IDtoEve
   protected _channel?: amqplib.Channel;
   private _reconnecting = false;
   private _abortReconnectController?: AbortController;
+  private _pending: IDtoEvent<IDtoPayload>[] = [];
+  private _flushing = false;
 
   /**
    * Constructor for the class.
@@ -49,41 +52,20 @@ export class RabbitMqDtoSender extends AbstractDtoEventSender implements IDtoEve
    * Sends a Dto event to a RabbitMQ exchange.
    *
    * Publishes the provided event to the configured RabbitMQ exchange using the current channel.
-   * Throws an error if the RabbitMQ channel is not available.
+   * While the channel is down, or earlier buffered events are still being replayed, the event is
+   * buffered (FIFO, at most MAX_PENDING_EVENTS, oldest dropped first) and published after reconnect.
    *
    * @param event - The Dto event to be sent.
-   * @returns A promise that resolves to an object indicating whether the message was successfully published.
-   * @throws {Error} If the RabbitMQ channel is not available.
+   * @returns A promise that resolves to true when the event was handed to the channel, false when
+   *   it was buffered for later replay.
    */
   async sendEvent(event: IDtoEvent<IDtoPayload>): Promise<boolean> {
-    const exchange = this._config.messageBroker?.amqp?.exchange as string;
-    if (!this._channel) {
-      throw new Error('RabbitMQ is down. Cannot send message.');
+    if (!this._channel || this._pending.length > 0) {
+      this._enqueue(event);
+      void this._flushPending();
+      return false;
     }
-    await this._channel.assertExchange(exchange, 'headers', { durable: false });
-    /*await channel.assertQueue(queueName, {
-      durable: false,
-      autoDelete: true,
-      exclusive: false,
-    });*/
-    const channel = this._channel;
-
-    this._logger.debug(`Publishing to ${exchange}:`, event);
-
-    const success = channel.publish(
-      exchange || '',
-      '',
-      Buffer.from(JSON.stringify(instanceToPlain(event)), 'utf-8'),
-      {
-        contentEncoding: 'utf-8',
-        contentType: 'application/json',
-        headers: {
-          ...event._context,
-          eventId: event._eventId,
-        },
-      },
-    );
-    return success;
+    return this._publish(this._channel, event);
   }
 
   /**
@@ -178,6 +160,89 @@ export class RabbitMqDtoSender extends AbstractDtoEventSender implements IDtoEve
       this._logger.error('Failed to reconnect to RabbitMQ (context: _handleDisconnect)', err);
     } finally {
       this._reconnecting = false;
+    }
+    await this._flushPending();
+  }
+
+  /**
+   * Publishes one event on the given channel.
+   */
+  private async _publish(
+    channel: amqplib.Channel,
+    event: IDtoEvent<IDtoPayload>,
+  ): Promise<boolean> {
+    const exchange = this._config.messageBroker?.amqp?.exchange as string;
+    await channel.assertExchange(exchange, 'headers', { durable: false });
+    /*await channel.assertQueue(queueName, {
+      durable: false,
+      autoDelete: true,
+      exclusive: false,
+    });*/
+
+    this._logger.debug(`Publishing to ${exchange}:`, event);
+
+    return channel.publish(
+      exchange || '',
+      '',
+      Buffer.from(JSON.stringify(instanceToPlain(event)), 'utf-8'),
+      {
+        contentEncoding: 'utf-8',
+        contentType: 'application/json',
+        headers: {
+          ...event._context,
+          eventId: event._eventId,
+        },
+      },
+    );
+  }
+
+  private _enqueue(event: IDtoEvent<IDtoPayload>): void {
+    if (this._pending.length >= RabbitMqDtoSender.MAX_PENDING_EVENTS) {
+      const dropped = this._pending.shift();
+      this._logger.warn(
+        `Pending-event buffer is full (${RabbitMqDtoSender.MAX_PENDING_EVENTS}); dropping oldest event ${dropped?._eventId}.`,
+      );
+    }
+    this._pending.push(event);
+    if (this._pending.length === 1) {
+      this._logger.warn(
+        `RabbitMQ channel unavailable; buffering events for later publish, starting with ${event._eventId}.`,
+      );
+    }
+  }
+
+  /**
+   * Replays buffered events in FIFO order. A publish that fails because the channel went away is
+   * kept for the next reconnect; one that fails on a live channel is dropped so it cannot block
+   * the rest.
+   */
+  private async _flushPending(): Promise<void> {
+    if (this._flushing) return;
+    this._flushing = true;
+    try {
+      if (this._pending.length > 0 && this._channel) {
+        this._logger.info(`Replaying ${this._pending.length} buffered event(s) to RabbitMQ.`);
+      }
+      while (this._pending.length > 0) {
+        const channel = this._channel;
+        if (!channel) return;
+        const event = this._pending.shift();
+        if (!event) break;
+        try {
+          await this._publish(channel, event);
+        } catch (err) {
+          if (this._channel !== channel) {
+            this._pending.unshift(event);
+            return;
+          }
+          this._logger.error(
+            `Failed to replay buffered event ${event._eventId}; dropping it.`,
+            err,
+          );
+        }
+      }
+    } finally {
+      this._flushing = false;
     }
   }
 }
