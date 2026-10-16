@@ -20,6 +20,7 @@ import {
   RabbitMqDtoSender,
 } from '@ocpi/handlers/index.js';
 import { getDtoEventHandlerMetaData } from '@ocpi/handlers/as-dto-event-handler.js';
+import { DtoRouter } from '@ocpi/modules/dto-router/index.js';
 
 // Shared by the pg fixture and the client-options assertion.
 const FIXTURE_VALUE = 'pw';
@@ -597,6 +598,45 @@ describe('PgNotifyEventSubscriber', () => {
     expect(handleError.mock.calls[0][0]).toBeInstanceOf(SyntaxError);
   });
 
+  it('a rejecting async handler is reported to handleError instead of escaping the emitter', async () => {
+    const { subscriber, client, logger } = buildSubscriber();
+    await subscriber.init();
+    const failure = new Error('RabbitMQ is down. Cannot send message.');
+    const handleEvent = vi.fn().mockRejectedValue(failure);
+    const handleError = vi.fn();
+    await subscriber.subscribe('tariff-events', handleEvent, handleError);
+
+    expect(() =>
+      client.emit('notification', {
+        channel: 'tariff-events',
+        payload: JSON.stringify({ operation: 'UPDATE', data: { id: 7 } }),
+      }),
+    ).not.toThrow();
+
+    await vi.waitFor(() => expect(handleError).toHaveBeenCalledWith(failure));
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error.mock.calls[0][0]).toBe('Failed to handle notification on "tariff-events":');
+  });
+
+  it('a synchronously throwing handler is reported to handleError', async () => {
+    const { subscriber, client } = buildSubscriber();
+    await subscriber.init();
+    const failure = new Error('boom');
+    const handleEvent = vi.fn(() => {
+      throw failure;
+    });
+    const handleError = vi.fn();
+    await subscriber.subscribe('tariff-events', handleEvent, handleError);
+
+    client.emit('notification', {
+      channel: 'tariff-events',
+      payload: JSON.stringify({ operation: 'UPDATE', data: { id: 7 } }),
+    });
+
+    expect(handleError).toHaveBeenCalledTimes(1);
+    expect(handleError).toHaveBeenCalledWith(failure);
+  });
+
   it('notification on a channel without a handler is dropped', async () => {
     const { subscriber, client } = buildSubscriber();
     await subscriber.init();
@@ -651,5 +691,42 @@ describe('PgNotifyEventSubscriber', () => {
       payload: JSON.stringify({ operation: 'INSERT', data: {} }),
     });
     expect(handleEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('DtoRouter over pg NOTIFY and RabbitMQ', () => {
+  it('a notification while the broker is reconnecting does not escape the pg emitter', async () => {
+    const channel = aChannel();
+    const connection = aConnection(channel);
+    amqp.connect.mockResolvedValueOnce(connection).mockReturnValueOnce(new Promise(() => {}));
+    const logger = aLogger();
+    const config = Object.assign({}, amqpConfig(), pgConfig());
+    const router = new DtoRouter({
+      config,
+      logger,
+      rabbitMqDtoSender: new RabbitMqDtoSender({ config, logger } as never),
+      pgNotifyEventSubscriber: new PgNotifyEventSubscriber({ config, logger } as never),
+    } as never);
+    await router.init();
+    await router.subscribe('location-events', DtoEventType.UPDATE, DtoEventObjectType.Location);
+    const pgClient = pgMock.instances[pgMock.instances.length - 1];
+    const onClose = connection.connection.on.mock.calls.find(
+      (c) => c[0] === 'close',
+    )![1] as () => void;
+    onClose();
+
+    expect(() =>
+      pgClient.emit('notification', {
+        channel: 'location-events',
+        payload: JSON.stringify({ operation: 'UPDATE', data: { id: 7 } }),
+      }),
+    ).not.toThrow();
+
+    await vi.waitFor(() =>
+      expect(logger.error).toHaveBeenCalledWith(
+        'location-events received error for eventType UPDATE and objectType Location: RabbitMQ is down. Cannot send message.',
+      ),
+    );
+    expect(channel.publish).not.toHaveBeenCalled();
   });
 });
