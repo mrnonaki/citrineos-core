@@ -567,7 +567,7 @@ const GATES_QUEUE = process.env.WALLET_GATES_QUEUE ?? 'wallet.gates';
 // literals are fine — CallAction is a type-only export and can't be used as a value.
 const STATUS_ACTION = 'StatusNotification';
 const TX_ACTION = 'TransactionEvent';
-const GATE_BINDINGS = [
+export const GATE_BINDINGS = [
   `frame.${FrameDirection.Inbound}.${STATUS_ACTION}`,
   `frame.${FrameDirection.Inbound}.${TX_ACTION}`,
 ];
